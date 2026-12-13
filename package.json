@@ -1,18 +1,18 @@
 {
-  "name": "takumi-player",
-  "version": "1.0.0",
-  "description": "匠 Takumi Player — by Takumi Hub",
+  "name": "puroro-player",
+  "version": "2.0.0",
+  "description": "Puroro Player \u2014 a pixel comfy cozy music player by Takumi Hub",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "build": "electron-builder"
   },
   "build": {
-    "appId": "com.takumihub.player",
-    "productName": "Takumi Player",
+    "appId": "com.takumihub.puroro",
+    "productName": "Puroro Player",
     "win": {
       "target": "nsis",
-      "icon": "renderer/assets/icon.ico"
+      "icon": "renderer/assets/art/icon.ico"
     },
     "nsis": {
       "oneClick": false,
@@ -21,12 +21,13 @@
     "files": [
       "main.js",
       "preload.js",
-      "renderer/**/*",
-      "assets/**/*"
+      "renderer/**/*"
     ]
   },
   "devDependencies": {
     "electron": "^42.3.2",
     "electron-builder": "^24.0.0"
-  }
+  },
+  "productName": "Puroro Player",
+  "author": "Takumi Hub"
 }

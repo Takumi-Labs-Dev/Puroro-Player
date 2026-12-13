@@ -1,425 +1,313 @@
 /* ────────────────────────────────────────────────────────
-   匠 Takumi Player — app.js
+   Puroro Player — app.js
 ──────────────────────────────────────────────────────── */
 
-// ── Sound System ────────────────────────────────────────
-const clickSound = new Audio('./assets/sounds/click.wav');
-clickSound.volume = 0.35;
-function playClick() { clickSound.currentTime = 0; clickSound.play().catch(() => {}); }
+const $ = (id) => document.getElementById(id);
+const audio = $('audio');
+
+const ROW_H = 40;          // must match --row-h in style.css
+const OVERSCAN = 6;        // extra rows drawn above and below the view
 
 // ── State ───────────────────────────────────────────────
-let allTracks      = [];
-let filteredTracks = [];
-let playlists      = [];
+let allTracks = [];
+let visible = [];          // library after search
+const byId = new Map();
+let playlists = [];
 let currentPlaylistId = null;
-let selectedIds    = new Set();   // multi-select
-let dragSrcIndex   = null;        // drag-to-reorder source
+const selected = new Set();
+let dragId = null;
 
-let queue      = [];
+let source = [];           // the list playback started from
+let queue = [];
 let queueIndex = -1;
-let isShuffled = false;
-let repeatMode = 0;               // 0=off 1=all 2=one
-let isDraggingProgress = false;
+let shuffled = false;
+let repeatMode = 0;        // 0 off, 1 all, 2 one
+let failures = 0;          // unplayable tracks in a row
 
-const audio = document.getElementById('audio');
+const current = () => queue[queueIndex];
 
-// ── DOM refs ────────────────────────────────────────────
-const $ = id => document.getElementById(id);
-const trackList     = $('track-list');
-const playerBar     = $('player-bar');
-const playerDisc    = $('player-disc');
-const playerTitle   = $('player-title');
-const playerSub     = $('player-sub');
-const progressFill  = $('progress-fill');
-const progressThumb = $('progress-thumb');
-const progressBar   = $('progress-bar');
-const timeCurrent   = $('time-current');
-const timeTotal     = $('time-total');
-const btnPlay       = $('btn-play');
-const iconPlay      = $('icon-play');
-const iconPause     = $('icon-pause');
-const btnShuffle    = $('btn-shuffle');
-const btnRepeat     = $('btn-repeat');
-const searchInput   = $('search-input');
-const folderLabel   = $('folder-label');
-const statTracks    = $('stat-tracks');
-const overlayWelcome= $('overlay-welcome');
-const appEl         = $('app');
-const selectionBar  = $('selection-bar');
-const selectionCount= $('selection-count');
-const chkSelectAll  = $('chk-select-all');
+// ── Virtual track list ──────────────────────────────────
+// Only the rows on screen exist in the page, so 50 tracks and 50,000 tracks
+// scroll the same. Rows are reused as you scroll.
+const scroller = $('track-scroll');
+const list = $('track-list');
+const pool = [];
+let framePending = false;
 
-const contextMenu = document.createElement('div');
-contextMenu.id = 'context-menu';
-document.body.appendChild(contextMenu);
+function makeRow() {
+  const row = document.createElement('div');
+  row.className = 'track-grid track-row';
+  row.draggable = true;
+  row.innerHTML =
+    '<span><button class="chk" tabindex="-1"></button></span>' +
+    '<span class="num"><b></b><span class="eq"><i></i><i></i><i></i></span></span>' +
+    '<span class="title"></span><span class="folder"></span><span><em></em></span>';
+  const [, num, title, folder, ext] = row.children;
+  row.parts = { chk: row.querySelector('.chk'), num: num.firstChild, title, folder, ext: ext.firstChild };
+  list.appendChild(row);
+  return row;
+}
 
-// ── Init ────────────────────────────────────────────────
-async function init() {
-  playlists = (await window.takumi.getPlaylists()) || [];
+function fillRow(row, index) {
+  const t = visible[index];
+  row.hidden = !t;
+  if (!t) return;
+  const p = row.parts;
+  if (row.track !== t || row.index !== index) {
+    row.track = t;
+    row.index = index;
+    row.dataset.id = t.id;
+    row.style.transform = `translateY(${index * ROW_H}px)`;
+    p.num.textContent = index + 1;
+    p.title.textContent = t.title;
+    p.title.title = t.title;
+    p.folder.textContent = t.folder;
+    p.ext.textContent = t.ext;
+  }
+  const isSelected = selected.has(t.id);
+  row.classList.toggle('selected', isSelected);
+  p.chk.classList.toggle('checked', isSelected);
+  row.classList.toggle('playing', current()?.id === t.id);
+  row.classList.toggle('dragging', dragId === t.id);
+  row.classList.toggle('alt', index % 2 === 1);
+}
 
-  window.takumi.onPromptFolderSelect(() => overlayWelcome.classList.remove('hidden'));
-  window.takumi.onMusicFolderLoaded((folder) => {
-    folderLabel.textContent = folder;
-    folderLabel.title = folder;
-  });
-  window.takumi.onTracksLoaded((tracks) => {
-    allTracks = tracks;
-    filteredTracks = [...tracks];
-    statTracks.textContent = `${tracks.length} track${tracks.length !== 1 ? 's' : ''}`;
-    selectedIds.clear();
-    renderTrackList();
-    appEl.classList.remove('hidden');
-    overlayWelcome.classList.add('hidden');
-  });
+function renderRows() {
+  framePending = false;
+  const first = Math.max(0, Math.floor(scroller.scrollTop / ROW_H) - OVERSCAN);
+  const count = Math.ceil(scroller.clientHeight / ROW_H) + OVERSCAN * 2;
+  while (pool.length < count) pool.push(makeRow());
+  // A row keeps the same element while it stays on screen.
+  for (let i = 0; i < pool.length; i++) {
+    const index = first + i;
+    fillRow(pool[index % pool.length], index);
+  }
+}
 
-  setupControls();
-  setupNav();
-  setupAudio();
-  setupProgressBar();
-  setupVolume();
-  setupSearch();
-  setupContextMenu();
-  setupSelectionBar();
+function requestRender() {
+  if (framePending) return;
+  framePending = true;
+  requestAnimationFrame(renderRows);
+}
+
+function renderLibrary() {
+  list.style.height = `${visible.length * ROW_H}px`;
+  for (const row of pool) row.track = null;
+  renderRows();
+  $('track-empty').classList.toggle('hidden', visible.length > 0);
+  scroller.classList.toggle('hidden', visible.length === 0);
+  $('track-empty-text').textContent = allTracks.length ? 'Puroro could not find that one.' : 'No music in this folder yet.';
+  updateSelectionUI();
+}
+
+// ── Library ─────────────────────────────────────────────
+function applyFilter() {
+  const q = $('search-input').value.trim().toLowerCase();
+  visible = q ? allTracks.filter(t => t.haystack.includes(q)) : allTracks.slice();
+}
+
+function setLibrary({ folderPath, tracks }) {
+  allTracks = tracks;
+  byId.clear();
+  for (const t of tracks) {
+    t.haystack = `${t.title}\n${t.folder}`.toLowerCase();
+    byId.set(t.id, t);
+  }
+  selected.clear();
+  $('folder-name').textContent = folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath;
+  $('folder-label').title = folderPath;
+  updateStats();
+  $('overlay-welcome').classList.add('hidden');
+  applyFilter();
+  scroller.scrollTop = 0;
+  renderLibrary();
   renderPlaylists();
 }
 
-// ── Folder ──────────────────────────────────────────────
-$('btn-select-folder').addEventListener('click', async () => {
-  const r = await window.takumi.selectMusicFolder();
-  if (!r) return;
-  folderLabel.textContent = r.folderPath;
-  folderLabel.title = r.folderPath;
-});
-$('btn-change-folder').addEventListener('click', async () => {
-  const r = await window.takumi.changeMusicFolder();
-  if (!r) return;
-  folderLabel.textContent = r.folderPath;
-  folderLabel.title = r.folderPath;
-});
-$('btn-refresh-folder').addEventListener('click', async () => {
-  playClick();
+function updateStats() {
+  $('stat-tracks').textContent = plural(allTracks.length, 'track');
+}
+
+async function chooseFolder() {
+  SFX.play('open');
+  const result = await window.puroro.chooseFolder();
+  if (result) { setLibrary(result); SFX.play('add'); }
+}
+
+async function refreshFolder() {
+  SFX.play('tap');
   const btn = $('btn-refresh-folder');
-  btn.textContent = '↺ Scanning…'; btn.disabled = true;
-  const r = await window.takumi.rescanFolder();
-  btn.textContent = '↺ Refresh'; btn.disabled = false;
-  if (!r) return;
-  folderLabel.textContent = r.folderPath;
-  folderLabel.title = r.folderPath;
-});
-
-// ── Track List Rendering ────────────────────────────────
-function renderTrackList(tracks = filteredTracks) {
-  trackList.innerHTML = '';
-  $('track-empty').classList.toggle('hidden', tracks.length > 0);
-
-  tracks.forEach((t, i) => {
-    const row = document.createElement('div');
-    const playing = isPlaying(t);
-    const sel     = selectedIds.has(t.id);
-    row.className = 'track-row' + (playing ? ' playing' : '') + (sel ? ' selected' : '');
-    row.dataset.id  = t.id;
-    row.dataset.idx = i;
-    row.draggable   = true;
-
-    row.innerHTML = `
-      <span class="col-check"><span class="row-chk ${sel ? 'checked' : ''}" data-id="${t.id}"></span></span>
-      <span class="col-num">${playing
-        ? `<span class="playing-indicator"><span></span><span></span><span></span></span>`
-        : i + 1}</span>
-      <span class="col-title">${escHtml(t.title)}</span>
-      <span class="col-folder">${escHtml(t.folder)}</span>
-      <span class="col-ext"><span>${escHtml(t.ext)}</span></span>
-    `;
-
-    // checkbox click — select/deselect
-    const chk = row.querySelector('.row-chk');
-    chk.addEventListener('mousedown', (e) => { e.stopPropagation(); });
-    chk.addEventListener('click', (e) => {
-      e.stopPropagation();
-      playClick();
-      toggleSelect(t.id);
-    });
-
-    // double click — play
-    row.addEventListener('dblclick', () => { playClick(); playTrack(t, tracks); });
-
-    // right click — context menu
-    row.addEventListener('contextmenu', (e) => showContextMenu(e, t, tracks));
-
-    // ── Drag to reorder ──────────────────────────────
-    row.addEventListener('dragstart', (e) => {
-      dragSrcIndex = i;
-      e.dataTransfer.setData('text/plain', String(i)); // store index reliably
-      e.dataTransfer.effectAllowed = 'move';
-      setTimeout(() => row.classList.add('dragging'), 0);
-    });
-    row.addEventListener('dragend', () => {
-      row.classList.remove('dragging');
-      document.querySelectorAll('.track-row').forEach(r => r.classList.remove('drag-over'));
-      dragSrcIndex = null;
-    });
-    row.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      document.querySelectorAll('.track-row').forEach(r => r.classList.remove('drag-over'));
-      row.classList.add('drag-over');
-    });
-    row.addEventListener('dragleave', () => {
-      row.classList.remove('drag-over');
-    });
-    row.addEventListener('drop', (e) => {
-      e.preventDefault();
-      document.querySelectorAll('.track-row').forEach(r => r.classList.remove('drag-over'));
-      const from = parseInt(e.dataTransfer.getData('text/plain'));
-      const to   = i;
-      if (isNaN(from) || from === to) return;
-      reorderTracks(from, to);
-    });
-
-    trackList.appendChild(row);
-  });
-
-  // sync select-all checkbox state
-  updateSelectAllState();
+  btn.disabled = true;
+  btn.classList.add('busy');
+  try {
+    const result = await window.puroro.loadLibrary();
+    if (result) { setLibrary(result); toast('Library refreshed ♪'); }
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('busy');
+  }
 }
 
-function reorderTracks(fromIdx, toIdx) {
-  // 1. Grab the track IDs at from/to positions BEFORE any mutation
-  const movedId  = filteredTracks[fromIdx]?.id;
-  const targetId = filteredTracks[toIdx]?.id;
-  if (!movedId || !targetId || movedId === targetId) return;
-
-  // 2. Reorder filteredTracks
-  const [moved] = filteredTracks.splice(fromIdx, 1);
-  filteredTracks.splice(toIdx, 0, moved);
-
-  // 3. Reorder allTracks using the same IDs (no index math, pure ID lookup)
-  const allFrom = allTracks.findIndex(t => t.id === movedId);
-  allTracks.splice(allFrom, 1);                                   // remove from old spot
-  const allTo = allTracks.findIndex(t => t.id === targetId);     // find target's new position
-  allTracks.splice(allTo, 0, moved);                             // insert before target
-
-  renderTrackList();
-}
-
-function isPlaying(t) {
-  return queue[queueIndex]?.id === t.id && !audio.paused;
-}
-
-function refreshPlayingHighlight() {
-  document.querySelectorAll('.track-row').forEach((row, i) => {
-    const id      = row.dataset.id;
-    const playing = queue[queueIndex]?.id === id;
-    row.classList.toggle('playing', playing);
-    const numEl = row.querySelector('.col-num');
-    if (numEl) {
-      numEl.innerHTML = playing
-        ? `<span class="playing-indicator"><span></span><span></span><span></span></span>`
-        : i + 1;
-    }
-  });
-}
-
-// ── Multi-select ────────────────────────────────────────
-function toggleSelect(id) {
-  if (selectedIds.has(id)) selectedIds.delete(id);
-  else selectedIds.add(id);
-  updateSelectionUI();
-}
-
+// ── Selection ───────────────────────────────────────────
 function updateSelectionUI() {
-  const count = selectedIds.size;
-  selectionBar.classList.toggle('hidden', count === 0);
-  selectionCount.textContent = `${count} selected`;
-  document.querySelectorAll('.track-row').forEach(row => {
-    const sel = selectedIds.has(row.dataset.id);
-    row.classList.toggle('selected', sel);
-    const chk = row.querySelector('.row-chk');
-    if (chk) chk.classList.toggle('checked', sel);
-  });
-  updateSelectAllState();
+  const count = selected.size;
+  $('selection-bar').classList.toggle('hidden', count === 0);
+  $('selection-count').textContent = `${count} selected`;
+  const hit = count ? visible.reduce((n, t) => n + selected.has(t.id), 0) : 0;
+  $('chk-all').classList.toggle('checked', visible.length > 0 && hit === visible.length);
+  $('chk-all').classList.toggle('partial', hit > 0 && hit < visible.length);
+  requestRender();
 }
 
-function updateSelectAllState() {
-  const total    = filteredTracks.length;
-  const selCount = filteredTracks.filter(t => selectedIds.has(t.id)).length;
-  chkSelectAll.classList.toggle('checked',       total > 0 && selCount === total);
-  chkSelectAll.classList.toggle('indeterminate', selCount > 0 && selCount < total);
-}
-
-chkSelectAll.addEventListener('click', (e) => {
-  e.stopPropagation();
-  playClick();
-  const allSelected = filteredTracks.every(t => selectedIds.has(t.id));
-  if (allSelected) {
-    filteredTracks.forEach(t => selectedIds.delete(t.id));
-  } else {
-    filteredTracks.forEach(t => selectedIds.add(t.id));
-  }
+function toggleSelect(id) {
+  if (!selected.delete(id)) selected.add(id);
+  SFX.play('select');
   updateSelectionUI();
+}
+
+function selectAll(on) {
+  for (const t of visible) on ? selected.add(t.id) : selected.delete(t.id);
+  SFX.play('select');
+  updateSelectionUI();
+}
+
+function clearSelection() {
+  selected.clear();
+  updateSelectionUI();
+}
+
+const selectedTracks = () => allTracks.filter(t => selected.has(t.id));
+
+// Removes from the list until the next refresh. Files and playlists stay put.
+function removeFromLibrary(tracks) {
+  const gone = new Set(tracks.map(t => t.id));
+  allTracks = allTracks.filter(t => !gone.has(t.id));
+  for (const id of gone) selected.delete(id);
+  updateStats();
+  applyFilter();
+  renderLibrary();
+  SFX.play('remove');
+  toast(`Removed ${plural(gone.size, 'track')} until next refresh`);
+}
+
+// ── Library events (one listener each, not one per row) ──
+const rowOf = (e) => e.target.closest('.track-row');
+
+list.addEventListener('click', (e) => {
+  const row = rowOf(e);
+  if (row && (e.target.closest('.chk') || e.ctrlKey || e.metaKey)) toggleSelect(row.track.id);
 });
 
-function setupSelectionBar() {
-  $('btn-sel-clear').addEventListener('click', () => {
-    playClick();
-    selectedIds.clear();
-    updateSelectionUI();
-  });
+list.addEventListener('dblclick', (e) => {
+  const row = rowOf(e);
+  if (row && !e.target.closest('.chk')) { SFX.play('play'); playTrack(row.track, visible); }
+});
 
-  $('btn-sel-play').addEventListener('click', () => {
-    playClick();
-    const selTracks = filteredTracks.filter(t => selectedIds.has(t.id));
-    if (!selTracks.length) return;
-    playTrack(selTracks[0], selTracks);
-    selectedIds.clear();
-    updateSelectionUI();
-  });
+list.addEventListener('contextmenu', (e) => {
+  const row = rowOf(e);
+  if (row) showTrackMenu(e, row.track);
+});
 
-  $('btn-sel-delete').addEventListener('click', () => {
-    playClick();
-    deleteSelectedTracks();
-  });
+enableReorder(list, '.track-row', (row) => row.track.id, (fromId, toId) => {
+  moveBefore(allTracks, allTracks.findIndex(t => t.id === fromId), allTracks.findIndex(t => t.id === toId));
+  applyFilter();
+  renderLibrary();
+});
 
-  $('btn-sel-add-playlist').addEventListener('click', (e) => {
-    playClick();
-    showPlaylistPickerMenu(e);
-  });
+// Moves item `from` onto position `to` (works in both directions).
+function moveBefore(array, from, to) {
+  if (from < 0 || to < 0 || from === to) return false;
+  array.splice(to, 0, ...array.splice(from, 1));
+  return true;
 }
 
-function deleteSelectedTracks() {
-  allTracks     = allTracks.filter(t => !selectedIds.has(t.id));
-  filteredTracks = filteredTracks.filter(t => !selectedIds.has(t.id));
-  // also remove from all playlists
-  playlists.forEach(pl => {
-    pl.tracks = pl.tracks.filter(id => !selectedIds.has(id));
+function enableReorder(container, selector, keyOf, onMove) {
+  let over = null;
+  const mark = (row) => {
+    if (row === over) return;
+    over?.classList.remove('drag-over');
+    over = row;
+    over?.classList.add('drag-over');
+  };
+  container.addEventListener('dragstart', (e) => {
+    const row = e.target.closest(selector);
+    if (!row) return;
+    dragId = keyOf(row);
+    e.dataTransfer.setData('text/plain', '');
+    e.dataTransfer.effectAllowed = 'move';
+    requestAnimationFrame(() => row.classList.add('dragging'));
   });
-  savePlaylists();
-  statTracks.textContent = `${allTracks.length} track${allTracks.length !== 1 ? 's' : ''}`;
-  selectedIds.clear();
-  updateSelectionUI();
-  renderTrackList();
-}
-
-function showPlaylistPickerMenu(e) {
-  if (!playlists.length) {
-    openModal((name) => {
-      if (!name) return;
-      const pl = { id: uid(), name, tracks: [] };
-      playlists.push(pl);
-      selectedIds.forEach(id => pl.tracks.push(id));
-      savePlaylists();
-      renderPlaylists();
-      selectedIds.clear();
-      updateSelectionUI();
-    });
-    return;
-  }
-  contextMenu.innerHTML = `
-    <div class="ctx-label">Add ${selectedIds.size} track(s) to:</div>
-    ${playlists.map(p => `<div class="ctx-item" data-action="addsel" data-plid="${p.id}">+ ${escHtml(p.name)}</div>`).join('')}
-    <div class="ctx-sep"></div>
-    <div class="ctx-item" data-action="newpl-sel">+ New Playlist…</div>
-  `;
-  const rect = e.currentTarget.getBoundingClientRect();
-  contextMenu.style.display = 'block';
-  contextMenu.style.left = rect.left + 'px';
-  contextMenu.style.top  = (rect.bottom + 4) + 'px';
-
-  contextMenu.querySelectorAll('.ctx-item').forEach(item => {
-    item.addEventListener('click', () => {
-      const action = item.dataset.action;
-      if (action === 'addsel') {
-        const pl = playlists.find(p => p.id === item.dataset.plid);
-        if (pl) { selectedIds.forEach(id => { if (!pl.tracks.includes(id)) pl.tracks.push(id); }); savePlaylists(); renderPlaylists(); }
-      } else if (action === 'newpl-sel') {
-        openModal((name) => {
-          if (!name) return;
-          const pl = { id: uid(), name, tracks: [...selectedIds] };
-          playlists.push(pl);
-          savePlaylists();
-          renderPlaylists();
-        });
-      }
-      selectedIds.clear();
-      updateSelectionUI();
-      hideContextMenu();
-    });
+  container.addEventListener('dragover', (e) => {
+    const row = e.target.closest(selector);
+    if (dragId === null || !row) return;
+    e.preventDefault();
+    mark(row);
+  });
+  container.addEventListener('drop', (e) => {
+    const row = e.target.closest(selector);
+    if (dragId === null || !row) return;
+    e.preventDefault();
+    const from = dragId;
+    const to = keyOf(row);
+    dragId = null;
+    mark(null);
+    if (from !== to) { SFX.play('tap'); onMove(from, to); }
+  });
+  container.addEventListener('dragend', () => {
+    dragId = null;
+    mark(null);
+    container.querySelectorAll('.dragging').forEach(r => r.classList.remove('dragging'));
   });
 }
 
 // ── Playback ────────────────────────────────────────────
-function playTrack(track, sourceList) {
-  queue = [...sourceList];
-  if (isShuffled) shuffleQueue(track);
-  queueIndex = queue.findIndex(t => t.id === track.id);
+function shuffleFrom(tracks, first) {
+  const rest = tracks.filter(t => t !== first);
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [rest[i], rest[j]] = [rest[j], rest[i]];
+  }
+  return first ? [first, ...rest] : rest;
+}
+
+function playTrack(track, fromList) {
+  source = fromList.slice();
+  queue = shuffled ? shuffleFrom(source, track) : source.slice();
+  queueIndex = queue.indexOf(track);
+  failures = 0;
   loadAndPlay();
 }
 
 function loadAndPlay() {
-  const t = queue[queueIndex];
+  const t = current();
   if (!t) return;
-  audio.src = `file://${t.path}`;
-  audio.play();
-  playerBar.classList.remove('hidden');
-  playerTitle.textContent = t.title;
-  playerSub.textContent   = t.ext + ' · Takumi Player';
-  playerDisc.classList.add('playing');
-  iconPlay.classList.add('hidden');
-  iconPause.classList.remove('hidden');
-  refreshPlayingHighlight();
-}
-
-function shuffleQueue(currentTrack) {
-  const others = queue.filter(t => t.id !== currentTrack?.id);
-  for (let i = others.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [others[i], others[j]] = [others[j], others[i]];
-  }
-  queue = currentTrack ? [currentTrack, ...others] : others;
-}
-
-// ── Controls ─────────────────────────────────────────────
-function setupControls() {
-  btnPlay.addEventListener('click',    () => { playClick(); togglePlay(); });
-  $('btn-prev').addEventListener('click', () => { playClick(); prevTrack(); });
-  $('btn-next').addEventListener('click', () => { playClick(); nextTrack(); });
-
-  btnShuffle.addEventListener('click', () => {
-    playClick();
-    isShuffled = !isShuffled;
-    btnShuffle.classList.toggle('active', isShuffled);
-    if (isShuffled && queue.length > 1) { const cur = queue[queueIndex]; shuffleQueue(cur); queueIndex = 0; }
-  });
-
-  btnRepeat.addEventListener('click', () => {
-    playClick();
-    repeatMode = (repeatMode + 1) % 3;
-    btnRepeat.classList.toggle('active', repeatMode > 0);
-    btnRepeat.style.opacity = repeatMode === 0 ? '' : '1';
-    btnRepeat.title = ['Repeat: Off','Repeat: All','Repeat: One'][repeatMode];
-  });
+  audio.src = t.url;
+  audio.play().catch(() => {});  // real failures arrive on the 'error' event
+  $('player-title').textContent = t.title;
+  $('player-title').title = t.title;
+  $('player-sub').textContent = `${t.ext} · ${t.folder === '/' ? 'your library' : t.folder}`;
+  setProgress(0, true);
+  $('time-current').textContent = '0:00';
+  $('time-total').textContent = '0:00';
+  requestRender();
+  markPlayingInPlaylist();
 }
 
 function togglePlay() {
-  if (!queue.length) return;
-  if (audio.paused) {
-    audio.play(); playerDisc.classList.add('playing');
-    iconPlay.classList.add('hidden'); iconPause.classList.remove('hidden');
-  } else {
-    audio.pause(); playerDisc.classList.remove('playing');
-    iconPlay.classList.remove('hidden'); iconPause.classList.add('hidden');
+  if (!queue.length) {
+    if (visible.length) playTrack(visible[0], visible);
+    return;
   }
+  if (audio.paused) { SFX.play('play'); audio.play().catch(() => {}); }
+  else { SFX.play('pause'); audio.pause(); }
 }
 
 function nextTrack() {
-  if (!queue.length) return;
-  if (repeatMode === 2) { audio.currentTime = 0; audio.play(); return; }
-  queueIndex++;
-  if (queueIndex >= queue.length) {
-    if (repeatMode === 1) queueIndex = 0;
-    else { queueIndex = queue.length - 1; return; }
-  }
+  if (!queue.length) return false;
+  if (queueIndex + 1 >= queue.length && repeatMode === 0) return false;
+  queueIndex = (queueIndex + 1) % queue.length;
   loadAndPlay();
+  return true;
 }
 
 function prevTrack() {
@@ -429,387 +317,481 @@ function prevTrack() {
   loadAndPlay();
 }
 
-// ── Audio Events ─────────────────────────────────────────
-function setupAudio() {
-  audio.addEventListener('ended', nextTrack);
-  audio.addEventListener('pause', () => {
-    playerDisc.classList.remove('playing');
-    iconPlay.classList.remove('hidden'); iconPause.classList.add('hidden');
-  });
-  audio.addEventListener('play', () => {
-    playerDisc.classList.add('playing');
-    iconPlay.classList.add('hidden'); iconPause.classList.remove('hidden');
-    refreshPlayingHighlight();
-  });
-  audio.addEventListener('timeupdate', updateProgress);
-  audio.addEventListener('loadedmetadata', () => { timeTotal.textContent = formatTime(audio.duration); });
-  audio.volume = 0.8;
-}
-
-function updateProgress() {
-  if (isDraggingProgress || !audio.duration) return;
-  const pct = (audio.currentTime / audio.duration) * 100;
-  progressFill.style.width = pct + '%';
-  progressThumb.style.left = pct + '%';
-  timeCurrent.textContent  = formatTime(audio.currentTime);
-}
-
-// ── Progress Bar ─────────────────────────────────────────
-function setupProgressBar() {
-  function seek(e) {
-    const rect = progressBar.getBoundingClientRect();
-    const pct  = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    progressFill.style.width = (pct * 100) + '%';
-    progressThumb.style.left = (pct * 100) + '%';
-    timeCurrent.textContent  = formatTime(pct * (audio.duration || 0));
-    if (audio.duration) audio.currentTime = pct * audio.duration;
+function toggleShuffle() {
+  shuffled = !shuffled;
+  const t = current();
+  if (t) {
+    queue = shuffled ? shuffleFrom(source, t) : source.slice(); // off = original order again
+    queueIndex = Math.max(0, queue.indexOf(t));
   }
-  progressBar.addEventListener('mousedown', (e) => {
-    isDraggingProgress = true;
-    document.body.style.userSelect = 'none';
-    seek(e);
-    const move = (ev) => seek(ev);
-    const up   = () => {
-      isDraggingProgress = false;
-      document.body.style.userSelect = '';
-      document.removeEventListener('mouseup', up);
-      document.removeEventListener('mousemove', move);
+  $('btn-shuffle').classList.toggle('active', shuffled);
+  SFX.play(shuffled ? 'on' : 'off');
+  toast(shuffled ? 'Shuffle on' : 'Shuffle off');
+}
+
+function cycleRepeat() {
+  repeatMode = (repeatMode + 1) % 3;
+  const label = ['Repeat: Off', 'Repeat: All', 'Repeat: One'][repeatMode];
+  const btn = $('btn-repeat');
+  btn.classList.toggle('active', repeatMode > 0);
+  btn.firstElementChild.className = `icon ${repeatMode === 2 ? 'i-repeat-one' : 'i-repeat'}`;
+  btn.title = label;
+  SFX.play(repeatMode ? 'on' : 'off');
+  toast(label);
+}
+
+function insertNext(tracks) {
+  if (!queue.length) { playTrack(tracks[0], tracks); return; }
+  queue.splice(queueIndex + 1, 0, ...tracks);
+  source.push(...tracks.filter(t => !source.includes(t)));
+  SFX.play('add');
+  toast('Playing next ♪');
+}
+
+// Reflects play/pause everywhere: button, record, cat, row equaliser.
+let sleepTimer = null;
+function setPlayingState(playing) {
+  document.body.classList.toggle('is-playing', playing);
+  $('btn-play').firstElementChild.className = `icon ${playing ? 'i-pause' : 'i-play'}`;
+  clearTimeout(sleepTimer);
+  setCat(playing ? 'dance' : 'idle');
+  if (!playing) sleepTimer = setTimeout(() => setCat('sleep'), 45000);
+}
+
+function setCat(mood) {
+  $('cat').className = `sprite cat ${mood}`;
+}
+
+audio.addEventListener('play', () => setPlayingState(true));
+audio.addEventListener('pause', () => setPlayingState(false));
+audio.addEventListener('playing', () => { failures = 0; });
+audio.addEventListener('ended', () => {
+  if (repeatMode === 2) { audio.currentTime = 0; audio.play(); return; }
+  if (!nextTrack()) setPlayingState(false);
+});
+audio.addEventListener('error', () => {
+  const t = current();
+  if (!t) return;
+  toast(`Couldn't play "${t.title}"`);
+  failures++;
+  if (failures >= Math.min(queue.length, 5) || !nextTrack()) setPlayingState(false);
+});
+
+// ── Progress and volume sliders ─────────────────────────
+// Sliders move with transforms only, which the GPU handles without re-layout.
+function setSlider(el, ratio) {
+  el.querySelector('.slider-fill').style.transform = `scaleX(${ratio})`;
+  el.querySelector('.slider-rail').style.transform = `translateX(${ratio * 100}%)`;
+}
+
+let seeking = false;
+let shownSecond = -1;
+
+function setProgress(ratio, instant) {
+  const bar = $('progress-bar');
+  bar.classList.toggle('instant', !!instant);
+  setSlider(bar, ratio);
+}
+
+audio.addEventListener('timeupdate', () => {
+  if (seeking || !audio.duration || document.hidden) return;
+  setProgress(audio.currentTime / audio.duration);
+  const second = Math.floor(audio.currentTime);
+  if (second !== shownSecond) {
+    shownSecond = second;
+    $('time-current').textContent = formatTime(second);
+  }
+});
+audio.addEventListener('loadedmetadata', () => { $('time-total').textContent = formatTime(audio.duration); });
+
+function draggable(el, onRatio, onDone) {
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const rect = el.getBoundingClientRect();
+    const ratio = (ev) => Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    let last = ratio(e);
+    el.setPointerCapture(e.pointerId);
+    onRatio(last);
+    const move = (ev) => { last = ratio(ev); onRatio(last); };
+    const up = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('lostpointercapture', up);
+      onDone?.(last);
     };
-    document.addEventListener('mouseup', up);
-    document.addEventListener('mousemove', move);
+    el.addEventListener('pointermove', move);
+    el.addEventListener('lostpointercapture', up);
   });
 }
 
-// ── Volume ────────────────────────────────────────────────
-function setupVolume() {
-  const bar  = $('volume-bar');
-  const fill = $('volume-fill');
-  const thumb= $('volume-thumb');
-  let vol    = 0.8;
+// Preview while dragging, seek once on release (no audio stutter).
+draggable($('progress-bar'), (r) => {
+  seeking = true;
+  setProgress(r, true);
+  $('time-current').textContent = formatTime(r * (audio.duration || 0));
+}, (r) => {
+  seeking = false;
+  shownSecond = -1;
+  if (audio.duration) audio.currentTime = r * audio.duration;
+});
 
-  function setVolume(pct) {
-    vol = Math.max(0, Math.min(1, pct));
-    audio.volume    = vol;
-    fill.style.width = (vol * 100) + '%';
-    thumb.style.left = (vol * 100) + '%';
-  }
-  function dragVolume(e) {
-    const rect = bar.getBoundingClientRect();
-    setVolume((e.clientX - rect.left) / rect.width);
-  }
-  setVolume(0.8);
-
-  bar.addEventListener('mousedown', (e) => {
-    document.body.style.userSelect = 'none';
-    dragVolume(e);
-    const move = (ev) => dragVolume(ev);
-    const up   = () => {
-      document.body.style.userSelect = '';
-      document.removeEventListener('mousemove', move);
-      document.removeEventListener('mouseup', up);
-    };
-    document.addEventListener('mousemove', move);
-    document.addEventListener('mouseup', up);
-  });
-  bar.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    setVolume(vol - e.deltaY * 0.001);
-  }, { passive: false });
+function setVolume(v) {
+  audio.volume = Math.max(0, Math.min(1, v));
+  setSlider($('volume-bar'), audio.volume);
 }
-
-// ── Search ────────────────────────────────────────────────
-function setupSearch() {
-  searchInput.addEventListener('input', () => {
-    const q = searchInput.value.trim().toLowerCase();
-    filteredTracks = q
-      ? allTracks.filter(t => t.title.toLowerCase().includes(q) || t.folder.toLowerCase().includes(q))
-      : [...allTracks];
-    renderTrackList();
-  });
-}
-
-// ── Navigation ────────────────────────────────────────────
-function setupNav() {
-  document.querySelectorAll('.nav-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      playClick();
-      document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const view = btn.dataset.view;
-      document.querySelectorAll('.view').forEach(v => v.classList.add('hidden'));
-      $(`view-${view}`).classList.remove('hidden');
-      if (view === 'playlists') renderPlaylists();
-    });
-  });
-}
-
-// ── Context Menu ──────────────────────────────────────────
-function setupContextMenu() {
-  document.addEventListener('click',       () => hideContextMenu());
-  document.addEventListener('contextmenu', (e) => { if (!e.target.closest('#context-menu')) hideContextMenu(); });
-}
-
-function showContextMenu(e, track, sourceList) {
+const saveVolume = () => localStorage.setItem('puroro.volume', audio.volume);
+draggable($('volume-bar'), setVolume, saveVolume);
+$('volume-bar').addEventListener('wheel', (e) => {
   e.preventDefault();
-  e.stopPropagation();
+  setVolume(audio.volume - Math.sign(e.deltaY) * 0.05);
+  saveVolume();
+}, { passive: false });
 
-  const isSel   = selectedIds.size > 1 && selectedIds.has(track.id);
-  const label   = isSel ? `${selectedIds.size} tracks` : `"${track.title}"`;
+// ── Context menu ────────────────────────────────────────
+const menu = $('context-menu');
 
-  contextMenu.innerHTML = `
-    <div class="ctx-label">${escHtml(label)}</div>
-    <div class="ctx-item" data-action="play">▶ Play Now</div>
-    <div class="ctx-item" data-action="next">Play Next</div>
-    <div class="ctx-sep"></div>
-    ${playlists.map(p => `<div class="ctx-item" data-action="addpl" data-plid="${p.id}">+ Add to "${escHtml(p.name)}"</div>`).join('')}
-    ${playlists.length ? '<div class="ctx-sep"></div>' : ''}
-    <div class="ctx-item" data-action="newpl">+ Add to New Playlist…</div>
-    <div class="ctx-sep"></div>
-    <div class="ctx-item danger" data-action="delete">✕ Remove from Library</div>
-  `;
-  contextMenu.style.display = 'block';
-  contextMenu.style.left    = e.clientX + 'px';
-  contextMenu.style.top     = e.clientY + 'px';
-
-  contextMenu.querySelectorAll('.ctx-item').forEach(item => {
-    item.addEventListener('click', () => {
-      playClick();
-      const action = item.dataset.action;
-      const targets = (isSel ? filteredTracks.filter(t => selectedIds.has(t.id)) : [track]);
-
-      if (action === 'play')   { playTrack(targets[0], isSel ? targets : sourceList); }
-      else if (action === 'next')  { targets.forEach(t => insertNext(t)); }
-      else if (action === 'addpl') { targets.forEach(t => addTrackToPlaylist(t, item.dataset.plid)); }
-      else if (action === 'newpl') { promptNewPlaylistWithTracks(targets); }
-      else if (action === 'delete') {
-        targets.forEach(t => { selectedIds.add(t.id); });
-        deleteSelectedTracks();
-      }
-      hideContextMenu();
-    });
-  });
-
-  // Reposition if offscreen
-  const { right, bottom } = contextMenu.getBoundingClientRect();
-  if (right  > window.innerWidth)  contextMenu.style.left = (e.clientX - contextMenu.offsetWidth)  + 'px';
-  if (bottom > window.innerHeight) contextMenu.style.top  = (e.clientY - contextMenu.offsetHeight) + 'px';
+// items: [label, action, className] or null for a divider
+function openMenu(x, y, heading, items) {
+  menu.textContent = '';
+  menu.appendChild(el('div', 'menu-label', heading));
+  for (const item of items) {
+    if (!item) { menu.appendChild(el('div', 'menu-sep')); continue; }
+    const [label, action, className = ''] = item;
+    const btn = el('button', `menu-item ${className}`, label);
+    btn.addEventListener('click', () => { hideMenu(); action(); });
+    menu.appendChild(btn);
+  }
+  menu.classList.remove('hidden');
+  const { offsetWidth: w, offsetHeight: h } = menu;
+  menu.style.left = `${Math.max(4, Math.min(x, innerWidth - w - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, innerHeight - h - 4))}px`;
+  SFX.play('open');
 }
 
-function hideContextMenu() { contextMenu.style.display = 'none'; }
+const hideMenu = () => menu.classList.add('hidden');
 
-function insertNext(track) {
-  if (!queue.length) { playTrack(track, allTracks); return; }
-  queue.splice(queueIndex + 1, 0, track);
+document.addEventListener('pointerdown', (e) => { if (!menu.contains(e.target)) hideMenu(); });
+window.addEventListener('blur', hideMenu);
+
+const playlistItems = (tracks) => [
+  ...playlists.map(p => [`+ ${p.name}`, () => addToPlaylist(p, tracks)]),
+  ['+ New playlist…', () => newPlaylist(tracks)],
+];
+
+function showTrackMenu(e, track) {
+  e.preventDefault();
+  const many = selected.size > 1 && selected.has(track.id);
+  const targets = many ? selectedTracks() : [track];
+  openMenu(e.clientX, e.clientY, many ? `${targets.length} tracks` : track.title, [
+    ['Play now', () => { SFX.play('play'); playTrack(targets[0], many ? targets : visible); }],
+    ['Play next', () => insertNext(targets)],
+    null,
+    ...playlistItems(targets),
+    null,
+    ['Remove from library', () => removeFromLibrary(targets), 'danger'],
+  ]);
 }
 
-// ── Playlists ─────────────────────────────────────────────
+// ── Playlists ───────────────────────────────────────────
+const currentPlaylist = () => playlists.find(p => p.id === currentPlaylistId);
+const tracksOf = (pl) => pl.tracks.map(id => byId.get(id)).filter(Boolean);
+
+function savePlaylists() { window.puroro.savePlaylists(playlists); }
+
 function renderPlaylists() {
-  const listEl     = $('playlist-list');
-  listEl.innerHTML = '';
-  const emptyState = $('playlist-empty-state');
-
-  if (!playlists.length) {
-    emptyState.classList.remove('hidden');
-    $('playlist-detail').classList.add('hidden');
-    return;
-  }
-  emptyState.classList.add('hidden');
-
-  playlists.forEach(pl => {
-    const item = document.createElement('div');
-    item.className = 'playlist-item' + (pl.id === currentPlaylistId ? ' active' : '');
-    item.innerHTML = `
-      <div class="playlist-item-name">${escHtml(pl.name)}</div>
-      <div class="playlist-item-count">${pl.tracks.length} track${pl.tracks.length !== 1 ? 's' : ''}</div>
-    `;
-    item.addEventListener('click', () => { playClick(); showPlaylistDetail(pl.id); });
+  if (!currentPlaylist()) currentPlaylistId = playlists[0]?.id ?? null;
+  const listEl = $('playlist-list');
+  listEl.textContent = '';
+  for (const pl of playlists) {
+    const item = el('button', `playlist-item${pl.id === currentPlaylistId ? ' active' : ''}`);
+    item.append(el('span', 'name', pl.name), el('span', 'count', plural(pl.tracks.length, 'track')));
+    item.addEventListener('click', () => { SFX.play('tap'); currentPlaylistId = pl.id; renderPlaylists(); });
     listEl.appendChild(item);
-  });
-
-  if (currentPlaylistId) showPlaylistDetail(currentPlaylistId);
-}
-
-function showPlaylistDetail(plId) {
-  currentPlaylistId = plId;
-  const pl = playlists.find(p => p.id === plId);
-  if (!pl) return;
-
-  document.querySelectorAll('.playlist-item').forEach(el => {
-    el.classList.toggle('active', el.querySelector('.playlist-item-name')?.textContent === pl.name);
-  });
-
-  const detail = $('playlist-detail');
-  detail.classList.remove('hidden');
-  $('playlist-empty-state').classList.add('hidden');
-  $('playlist-detail-name').textContent  = pl.name;
-  $('playlist-detail-count').textContent = `${pl.tracks.length} track${pl.tracks.length !== 1 ? 's' : ''}`;
-
-  const listEl     = $('playlist-track-list');
-  listEl.innerHTML = '';
-  const tracks = pl.tracks.map(id => allTracks.find(t => t.id === id)).filter(Boolean);
-
-  if (!tracks.length) {
-    listEl.innerHTML = '<div class="empty-state" style="min-height:100px">No tracks yet.<br>Right-click a track to add.</div>';
-    return;
   }
-
-  tracks.forEach((t, i) => {
-    const row       = document.createElement('div');
-    row.className   = 'playlist-track-row';
-    row.draggable   = true;
-    row.dataset.idx = i;
-    row.innerHTML   = `
-      <span class="pt-drag" title="Drag to reorder">⠿</span>
-      <span class="pt-num">${i + 1}</span>
-      <span class="pt-title">${escHtml(t.title)}</span>
-      <button class="pt-remove" title="Remove" data-idx="${i}">✕</button>
-    `;
-    row.addEventListener('dblclick', () => { playClick(); playTrack(t, tracks); });
-    row.querySelector('.pt-remove').addEventListener('click', (e) => {
-      e.stopPropagation(); playClick(); removeFromPlaylist(plId, i);
-    });
-
-    // ── Drag to reorder playlist ──────────────────────
-    row.addEventListener('dragstart', (e) => {
-      e.dataTransfer.setData('text/plain', String(i)); // reliable index via dataTransfer
-      e.dataTransfer.effectAllowed = 'move';
-      setTimeout(() => row.classList.add('dragging'), 0);
-    });
-    row.addEventListener('dragend', () => {
-      row.classList.remove('dragging');
-      listEl.querySelectorAll('.playlist-track-row').forEach(r => r.classList.remove('drag-over'));
-    });
-    row.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      listEl.querySelectorAll('.playlist-track-row').forEach(r => r.classList.remove('drag-over'));
-      row.classList.add('drag-over');
-    });
-    row.addEventListener('dragleave', () => {
-      row.classList.remove('drag-over');
-    });
-    row.addEventListener('drop', (e) => {
-      e.preventDefault();
-      listEl.querySelectorAll('.playlist-track-row').forEach(r => r.classList.remove('drag-over'));
-      const from = parseInt(e.dataTransfer.getData('text/plain'));
-      const to   = i;
-      if (isNaN(from) || from === to) return;
-
-      // same ID-based approach — grab IDs before mutation
-      const movedId  = pl.tracks[from];
-      const targetId = pl.tracks[to];
-      if (!movedId || !targetId) return;
-
-      pl.tracks.splice(from, 1);                          // remove from old spot
-      const newTo = pl.tracks.indexOf(targetId);          // find target after removal
-      pl.tracks.splice(newTo, 0, movedId);                // insert before target
-
-      savePlaylists();
-      showPlaylistDetail(plId);
-    });
-
-    listEl.appendChild(row);
-  });
+  renderPlaylistDetail();
 }
 
-function addTrackToPlaylist(track, plId) {
-  const pl = playlists.find(p => p.id === plId);
-  if (!pl || pl.tracks.includes(track.id)) return;
-  pl.tracks.push(track.id);
-  savePlaylists();
-  if (currentPlaylistId === plId) showPlaylistDetail(plId);
-  renderPlaylists();
-}
-
-function removeFromPlaylist(plId, idx) {
-  const pl = playlists.find(p => p.id === plId);
+function renderPlaylistDetail() {
+  const pl = currentPlaylist();
+  const tracks = pl ? tracksOf(pl) : [];
+  $('playlist-detail').classList.toggle('hidden', !pl);
+  $('playlist-empty').classList.toggle('hidden', tracks.length > 0);
+  $('playlist-empty').classList.toggle('below', !!pl);
+  $('playlist-empty-text').textContent = pl ? 'Right-click a song in the library to add it here.' : 'No playlists yet. Make a cozy one!';
   if (!pl) return;
-  pl.tracks.splice(idx, 1);
-  savePlaylists();
-  showPlaylistDetail(plId);
-  renderPlaylists();
-}
 
-function promptNewPlaylistWithTracks(tracks) {
-  openModal((name) => {
-    if (!name) return;
-    const pl = { id: uid(), name, tracks: tracks.map(t => t.id) };
-    playlists.push(pl);
-    savePlaylists();
-    renderPlaylists();
+  $('playlist-detail-name').textContent = pl.name;
+  $('playlist-detail-count').textContent = plural(tracks.length, 'track');
+
+  const rows = document.createDocumentFragment();
+  tracks.forEach((t, i) => {
+    const row = el('div', 'playlist-row');
+    row.draggable = true;
+    row.dataset.id = t.id;
+    const remove = el('button', 'pt-remove', '×');
+    remove.title = 'Remove from playlist';
+    row.append(el('span', 'num', i + 1), el('span', 'title', t.title), remove);
+    rows.appendChild(row);
   });
+  $('playlist-track-list').replaceChildren(rows);
+  markPlayingInPlaylist();
 }
 
-$('btn-new-playlist').addEventListener('click', () => {
-  playClick();
-  openModal((name) => {
-    if (!name) return;
+function markPlayingInPlaylist() {
+  const id = current()?.id;
+  for (const row of $('playlist-track-list').children) row.classList.toggle('playing', row.dataset.id === id);
+}
+
+$('playlist-track-list').addEventListener('click', (e) => {
+  const row = e.target.closest('.playlist-row');
+  const pl = currentPlaylist();
+  if (!row || !pl || !e.target.closest('.pt-remove')) return;
+  pl.tracks = pl.tracks.filter(id => id !== row.dataset.id);
+  savePlaylists();
+  renderPlaylists();
+  SFX.play('remove');
+});
+
+$('playlist-track-list').addEventListener('dblclick', (e) => {
+  const row = e.target.closest('.playlist-row');
+  if (!row || e.target.closest('.pt-remove')) return;
+  SFX.play('play');
+  playTrack(byId.get(row.dataset.id), tracksOf(currentPlaylist()));
+});
+
+enableReorder($('playlist-track-list'), '.playlist-row', (row) => row.dataset.id, (fromId, toId) => {
+  const pl = currentPlaylist();
+  if (moveBefore(pl.tracks, pl.tracks.indexOf(fromId), pl.tracks.indexOf(toId))) {
+    savePlaylists();
+    renderPlaylistDetail();
+  }
+});
+
+function addToPlaylist(pl, tracks) {
+  const have = new Set(pl.tracks);
+  const fresh = tracks.filter(t => !have.has(t.id));
+  pl.tracks.push(...fresh.map(t => t.id));
+  savePlaylists();
+  renderPlaylists();
+  clearSelection();
+  SFX.play('add');
+  toast(fresh.length ? `Added ${plural(fresh.length, 'track')} to ${pl.name}` : `Already in ${pl.name}`);
+}
+
+function newPlaylist(tracks = []) {
+  openModal('New Playlist', '', 'Create', (name) => {
     const pl = { id: uid(), name, tracks: [] };
     playlists.push(pl);
-    savePlaylists();
     currentPlaylistId = pl.id;
+    addToPlaylist(pl, tracks);
+    if (!tracks.length) toast(`Made "${name}"`);
+  });
+}
+
+function renamePlaylist() {
+  const pl = currentPlaylist();
+  if (!pl) return;
+  openModal('Rename Playlist', pl.name, 'Save', (name) => {
+    pl.name = name;
+    savePlaylists();
     renderPlaylists();
+    SFX.play('add');
+  });
+}
+
+// First click arms the button, second click deletes.
+let armTimer = null;
+function disarmDelete() {
+  clearTimeout(armTimer);
+  $('btn-delete-playlist').textContent = 'Delete';
+  $('btn-delete-playlist').dataset.armed = '';
+}
+function deletePlaylist() {
+  const btn = $('btn-delete-playlist');
+  if (btn.dataset.armed !== currentPlaylistId) {
+    disarmDelete();
+    btn.dataset.armed = currentPlaylistId;
+    btn.textContent = 'Sure?';
+    armTimer = setTimeout(disarmDelete, 2500);
+    SFX.play('tap');
+    return;
+  }
+  playlists = playlists.filter(p => p.id !== currentPlaylistId);
+  currentPlaylistId = null;
+  disarmDelete();
+  savePlaylists();
+  renderPlaylists();
+  SFX.play('remove');
+}
+
+// ── Modal ───────────────────────────────────────────────
+let modalDone = null;
+
+function openModal(title, value, okLabel, done) {
+  modalDone = done;
+  $('modal-title').textContent = title;
+  $('btn-modal-ok').textContent = okLabel;
+  $('modal-name').value = value;
+  $('modal').classList.remove('hidden');
+  $('modal-name').select();
+}
+
+function closeModal() {
+  $('modal').classList.add('hidden');
+  $('modal-name').blur();
+  modalDone = null;
+}
+
+$('modal-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('modal-name').value.trim();
+  if (!name) return;
+  const done = modalDone;
+  closeModal();
+  done?.(name);
+});
+$('btn-modal-cancel').addEventListener('click', () => { SFX.play('tap'); closeModal(); });
+
+// ── Wiring ──────────────────────────────────────────────
+const on = (id, fn) => $(id).addEventListener('click', fn);
+
+on('btn-min', () => window.puroro.minimize());
+on('btn-max', () => window.puroro.maximize());
+on('btn-close', () => window.puroro.close());
+on('btn-select-folder', chooseFolder);
+on('btn-change-folder', chooseFolder);
+on('btn-refresh-folder', refreshFolder);
+on('btn-play', togglePlay);
+on('btn-prev', () => { SFX.play('skip'); prevTrack(); });
+on('btn-next', () => { SFX.play('skip'); nextTrack(); });
+on('btn-shuffle', toggleShuffle);
+on('btn-repeat', cycleRepeat);
+on('btn-sfx', () => {
+  const enabled = SFX.toggle();
+  $('btn-sfx').classList.toggle('active', enabled);
+  toast(enabled ? 'Sound effects on' : 'Sound effects off');
+});
+on('cat', () => {
+  SFX.play('hello');
+  setCat('dance');
+  setTimeout(() => setCat(audio.paused ? 'idle' : 'dance'), 1500);
+});
+
+on('chk-all', () => selectAll(!visible.every(t => selected.has(t.id))));
+on('btn-sel-play', () => {
+  const tracks = selectedTracks();
+  if (!tracks.length) return;
+  SFX.play('play');
+  playTrack(tracks[0], tracks);
+  clearSelection();
+});
+on('btn-sel-add', (e) => {
+  const tracks = selectedTracks();
+  if (!playlists.length) { newPlaylist(tracks); return; }
+  const rect = e.currentTarget.getBoundingClientRect();
+  openMenu(rect.left, rect.bottom + 4, `Add ${plural(tracks.length, 'track')} to`, playlistItems(tracks));
+});
+on('btn-sel-remove', () => removeFromLibrary(selectedTracks()));
+on('btn-sel-clear', () => { SFX.play('tap'); clearSelection(); });
+
+on('btn-new-playlist', () => { SFX.play('open'); newPlaylist(); });
+on('btn-rename-playlist', renamePlaylist);
+on('btn-delete-playlist', deletePlaylist);
+on('btn-play-playlist', () => {
+  const tracks = currentPlaylist() ? tracksOf(currentPlaylist()) : [];
+  if (!tracks.length) return;
+  SFX.play('play');
+  playTrack(tracks[0], tracks);
+});
+
+document.querySelectorAll('.nav-btn').forEach(btn => btn.addEventListener('click', () => {
+  SFX.play('tap');
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('hidden', v.id !== `view-${btn.dataset.view}`));
+  if (btn.dataset.view === 'library') requestRender();
+}));
+
+// A very soft tick when the pointer lands on a button.
+document.addEventListener('pointerover', (e) => {
+  const btn = e.target.closest('.btn, .menu-item, .playlist-item');
+  if (btn && !btn.contains(e.relatedTarget)) SFX.play('hover');
+});
+
+// Clicking a button should not steal keyboard focus from the shortcuts.
+document.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
+
+let searchFrame = 0;
+$('search-input').addEventListener('input', () => {
+  cancelAnimationFrame(searchFrame); // several keys in one frame = one search
+  searchFrame = requestAnimationFrame(() => {
+    applyFilter();
+    scroller.scrollTop = 0;
+    renderLibrary();
   });
 });
 
-$('btn-delete-playlist').addEventListener('click', () => {
-  if (!currentPlaylistId) return;
-  playClick();
-  playlists = playlists.filter(p => p.id !== currentPlaylistId);
-  currentPlaylistId = null;
-  $('playlist-detail').classList.add('hidden');
-  savePlaylists();
-  renderPlaylists();
+scroller.addEventListener('scroll', requestRender, { passive: true });
+new ResizeObserver(requestRender).observe(scroller);
+
+// Stop animating while the window is out of sight.
+document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('asleep', document.hidden);
 });
 
-function savePlaylists() { window.takumi.savePlaylists(playlists); }
-
-// ── Modal ─────────────────────────────────────────────────
-let _modalCb = null;
-function openModal(cb) {
-  _modalCb = cb;
-  $('modal-playlist-name').value = '';
-  $('modal-playlist').classList.remove('hidden');
-  setTimeout(() => $('modal-playlist-name').focus(), 50);
-}
-function closeModal() { $('modal-playlist').classList.add('hidden'); _modalCb = null; }
-
-$('btn-modal-cancel').addEventListener('click', closeModal);
-$('btn-modal-create').addEventListener('click', () => {
-  const name = $('modal-playlist-name').value.trim();
-  if (name && _modalCb) _modalCb(name);
-  closeModal();
-});
-$('modal-playlist-name').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') $('btn-modal-create').click();
-  if (e.key === 'Escape') closeModal();
-});
-
-// ── Keyboard Shortcuts ────────────────────────────────────
 document.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT') return;
-  if (e.code === 'Space')      { e.preventDefault(); togglePlay(); }
-  if (e.code === 'ArrowRight') nextTrack();
-  if (e.code === 'ArrowLeft')  prevTrack();
-  if (e.code === 'Escape')     { selectedIds.clear(); updateSelectionUI(); }
-  if (e.code === 'KeyA' && (e.ctrlKey || e.metaKey)) {
-    e.preventDefault();
-    filteredTracks.forEach(t => selectedIds.add(t.id));
-    updateSelectionUI();
+  if (e.code === 'Escape') { hideMenu(); closeModal(); }
+  if (e.target.tagName === 'INPUT' || !$('modal').classList.contains('hidden')) {
+    if (e.code === 'Escape') e.target.blur();
+    return;
   }
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); }
+  else if (e.code === 'ArrowRight') { e.preventDefault(); nextTrack(); }
+  else if (e.code === 'ArrowLeft') { e.preventDefault(); prevTrack(); }
+  else if (e.code === 'Escape') clearSelection();
+  else if (e.code === 'KeyA' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); selectAll(true); }
 });
 
-// ── Helpers ───────────────────────────────────────────────
+// ── Helpers ─────────────────────────────────────────────
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+let toastTimer = null;
+function toast(message) {
+  const box = $('toast');
+  box.textContent = message;
+  box.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.classList.remove('show'), 1800);
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
 function formatTime(s) {
-  if (!s || isNaN(s)) return '0:00';
-  const m = Math.floor(s / 60), sec = Math.floor(s % 60);
-  return `${m}:${sec.toString().padStart(2, '0')}`;
+  if (!Number.isFinite(s) || s <= 0) return '0:00';
+  return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 }
-function escHtml(s) {
-  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
-function uid() {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+// ── Start ───────────────────────────────────────────────
+async function init() {
+  const savedVolume = parseFloat(localStorage.getItem('puroro.volume'));
+  setVolume(Number.isFinite(savedVolume) ? savedVolume : 0.8);
+  $('btn-sfx').classList.toggle('active', SFX.enabled);
+  SFX.play('hello');
+
+  playlists = (await window.puroro.getPlaylists()) || [];
+  $('folder-name').textContent = 'Scanning…';
+  const result = await window.puroro.loadLibrary();
+  if (result) setLibrary(result);
+  else {
+    $('folder-name').textContent = 'No folder yet';
+    renderLibrary();
+    renderPlaylists();
+    $('overlay-welcome').classList.remove('hidden');
+  }
 }
 
 init();
