@@ -12,7 +12,27 @@
 
 <sub>If Windows says "Windows protected your PC", click <b>More info</b> → <b>Run anyway</b>. The app is not code-signed.</sub>
 
+<img src="docs/screenshots/library.png" width="760" alt="The library view while a track plays, with Puroro dancing in the sidebar" />
+
 </div>
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/welcome.png" alt="Welcome screen: Puroro on a windowsill, with a button to choose your music folder" /></td>
+    <td width="50%"><img src="docs/screenshots/playlists.png" alt="Playlists view with a playlist open" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>First launch: pick your music folder</sub></td>
+    <td align="center"><sub>Playlists</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/screenshots/context-menu.png" width="70%" alt="Right-click menu on a track: play now, play next, add to a playlist, remove from library" /><br /><sub>Right-click a track to play it next or add it to a playlist</sub></td>
+  </tr>
+</table>
+
+<sub>The track names in these screenshots are placeholders.</sub>
 
 ## Features
 
