@@ -75,5 +75,5 @@ tools/             asset generators
 
 ## Credits
 
-Made by Takumi Hub. Released under the MIT License.
+Made by Takumi Labs. Released under the MIT License.
 Fonts: [Pixelify Sans](renderer/assets/fonts/LICENSE-PixelifySans.txt) and [DotGothic16](renderer/assets/fonts/LICENSE-DotGothic16.txt), SIL Open Font License.

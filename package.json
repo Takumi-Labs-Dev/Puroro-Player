@@ -1,7 +1,7 @@
 {
   "name": "puroro-player",
   "version": "2.0.0",
-  "description": "Puroro Player \u2014 a pixel comfy cozy music player by Takumi Hub",
+  "description": "Puroro Player \u2014 a pixel comfy cozy music player by Takumi Labs",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -36,5 +36,5 @@
     "electron-builder": "^24.0.0"
   },
   "productName": "Puroro Player",
-  "author": "Takumi Hub"
+  "author": "Takumi Labs"
 }
