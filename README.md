@@ -6,9 +6,9 @@
 
 **A pixel, comfy, cozy desktop music player.** Put your headphones on; Puroro already has.
 
-### [⬇️ Download for Windows](https://github.com/Takumi-Labs-Dev/Takumi-Player/releases/latest/download/PuroroPlayer-Setup.exe)
+### [⬇️ Download for Windows](https://github.com/Takumi-Labs-Dev/Puroro-Player/releases/latest/download/PuroroPlayer-Setup.exe)
 
-[Portable version, no install](https://github.com/Takumi-Labs-Dev/Takumi-Player/releases/latest/download/PuroroPlayer-Portable.exe) · [All releases](https://github.com/Takumi-Labs-Dev/Takumi-Player/releases)
+[Portable version, no install](https://github.com/Takumi-Labs-Dev/Puroro-Player/releases/latest/download/PuroroPlayer-Portable.exe) · [All releases](https://github.com/Takumi-Labs-Dev/Puroro-Player/releases)
 
 <sub>If Windows says "Windows protected your PC", click <b>More info</b> → <b>Run anyway</b>. The app is not code-signed.</sub>
 
