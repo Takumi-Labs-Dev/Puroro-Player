@@ -11,18 +11,25 @@
     "appId": "com.takumihub.puroro",
     "productName": "Puroro Player",
     "win": {
-      "target": "nsis",
+      "target": [
+        "nsis",
+        "portable"
+      ],
       "icon": "renderer/assets/art/icon.ico"
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "PuroroPlayer-Setup.${ext}"
     },
     "files": [
       "main.js",
       "preload.js",
       "renderer/**/*"
-    ]
+    ],
+    "portable": {
+      "artifactName": "PuroroPlayer-Portable.${ext}"
+    }
   },
   "devDependencies": {
     "electron": "^42.3.2",

@@ -6,6 +6,12 @@
 
 **A pixel, comfy, cozy desktop music player.** Put your headphones on; Puroro already has.
 
+### [⬇️ Download for Windows](https://github.com/Takumi-Labs-Dev/Takumi-Player/releases/latest/download/PuroroPlayer-Setup.exe)
+
+[Portable version, no install](https://github.com/Takumi-Labs-Dev/Takumi-Player/releases/latest/download/PuroroPlayer-Portable.exe) · [All releases](https://github.com/Takumi-Labs-Dev/Takumi-Player/releases)
+
+<sub>If Windows says "Windows protected your PC", click <b>More info</b> → <b>Run anyway</b>. The app is not code-signed.</sub>
+
 </div>
 
 ## Features
@@ -33,13 +39,11 @@ npm install
 npm start
 ```
 
-## Build the Windows installer
+## Publish a new version
 
-```bash
-npm run build
-```
+Change `version` in `package.json` (and run `npm install` so the lockfile matches), then push to `main`. GitHub builds the installer and portable app and publishes the release, so the download buttons above always give the newest one.
 
-The installer lands in `dist/`.
+To build on your own PC instead, run `npm run build`; the files land in `dist/`.
 
 ## Coming from Takumi Player
 
